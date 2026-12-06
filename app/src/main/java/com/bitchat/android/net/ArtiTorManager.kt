@@ -22,9 +22,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
 import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicLong
 
@@ -43,10 +45,12 @@ class ArtiTorManager internal constructor(
     },
     private val stopTimeoutMs: Long = STOP_TIMEOUT_MS,
     private val appScope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob()),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val modeFlow: StateFlow<TorMode> = TorPreferenceManager.modeFlow,
     private val completePendingWipe: (Application) -> Boolean = { app ->
         ArtiTorControl.completePendingWipe(app)
-    }
+    },
+    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     enum class TorState {
         OFF,
@@ -71,6 +75,7 @@ class ArtiTorManager internal constructor(
         private const val INACTIVITY_TIMEOUT_MS = AppConstants.Tor.INACTIVITY_TIMEOUT_MS
         private const val MAX_RETRY_ATTEMPTS = AppConstants.Tor.MAX_RETRY_ATTEMPTS
         private const val STOP_TIMEOUT_MS = AppConstants.Tor.STOP_TIMEOUT_MS
+        private const val STOP_SETTLE_DELAY_MS = 200L
 
         @Volatile
         private var INSTANCE: ArtiTorManager? = null
@@ -107,6 +112,7 @@ class ArtiTorManager internal constructor(
     private var bindRetryAttempts = 0
     private var inactivityJob: Job? = null
     private var retryJob: Job? = null
+    private val restartInFlight = AtomicBoolean(false)
     private var currentApplication: Application? = null
 
     private enum class LifecycleState { STOPPED, STARTING, RUNNING, STOPPING }
@@ -252,7 +258,7 @@ class ArtiTorManager internal constructor(
     }
 
     /** The native stop blocks until the client is gone: never on the caller's (possibly main) thread. */
-    private suspend fun stopNative() = withContext(Dispatchers.IO) { stopArtiInternal() }
+    private suspend fun stopNative() = withContext(ioDispatcher) { stopArtiInternal() }
 
     /** A start is between its first native call and its outcome; it may still create Arti files. */
     fun isStartInFlight(): Boolean = pendingStarts.get() > 0 || artiProxy?.isStartInFlight() == true
@@ -260,7 +266,8 @@ class ArtiTorManager internal constructor(
     /** startArti() calls not yet finished, counted before they stop the previous client. */
     private val pendingStarts = java.util.concurrent.atomic.AtomicInteger(0)
 
-    /** Bumped by every ON request; a bootstrap watcher from an older start never acts. */
+    /** Bumped by every ON request; a bootstrap watcher or queued restart from an older start never acts. */
+    @Volatile
     private var startGeneration = 0L
 
     /** Fully OFF: late Arti log lines are ignored once lifecycleState is STOPPED. */
@@ -552,17 +559,70 @@ class ArtiTorManager internal constructor(
         stopNative()
     }
 
+    /**
+     * Stop native Arti and await its `OFF` log transition within a single [timeoutMs] budget.
+     *
+     * Synchronous JNI teardown is bounded by native `SHUTDOWN_TIMEOUT` (3 s; overrun marks
+     * [hasNativeStopFailed] so panic wipe fails closed). Any elapsed native-stop duration is
+     * deducted before awaiting the `Stopped` log event.
+     */
     private suspend fun stopArtiAndWait(timeoutMs: Long = stopTimeoutMs) {
+        val startedMs = monotonicMillis()
         stopNative()
-        waitForStateTransition(target = TorState.OFF, timeoutMs = timeoutMs)
-        delay(200)
+        val nativeElapsedMs = (monotonicMillis() - startedMs).coerceAtLeast(0L)
+        val remainingMs = (timeoutMs - nativeElapsedMs).coerceAtLeast(0L)
+        if (remainingMs > 0L) {
+            waitForStateTransition(target = TorState.OFF, timeoutMs = remainingMs)
+        }
+        delay(STOP_SETTLE_DELAY_MS)
     }
 
-    private suspend fun restartArti(application: Application) {
-        Log.i(TAG, "Restarting Arti (keeping SOCKS proxy enabled)...")
-        stopArtiAndWait()
-        delay(RESTART_DELAY_MS)
-        startArti(application, useDelay = false)
+    /**
+     * Runs an automatic restart in its own coroutine. The watchdog and retry jobs request restarts,
+     * and stopping Arti cancels both jobs, so a restart running inside either would cancel itself.
+     *
+     * Holding [applyMutex] only across the bounded transition wait (and later the fresh start) rather
+     * than the [RESTART_DELAY_MS] backoff ensures a panic wipe (`applyMode(OFF)`) completes within
+     * [ArtiTorControl.STOP_TIMEOUT_MS] whenever native teardown returns within its bound. Finalizing
+     * [resetToOff] when [desiredMode] turns OFF during Phase 1 lets `applyMode(OFF)` return
+     * immediately without a second 7 s transition wait.
+     */
+    private fun launchRestart(application: Application, targetGeneration: Long = startGeneration) {
+        if (!restartInFlight.compareAndSet(false, true)) return
+        val job = appScope.launch(start = CoroutineStart.LAZY) {
+            val stoppedForRestart = applyMutex.withLock {
+                if (
+                    desiredMode != TorMode.ON ||
+                    startGeneration != targetGeneration ||
+                    (lifecycleState != LifecycleState.STARTING && lifecycleState != LifecycleState.RUNNING) ||
+                    _statusFlow.value.bootstrapPercent >= 100
+                ) {
+                    return@withLock false
+                }
+                Log.i(TAG, "Restarting Arti (withdrawing SOCKS proxy during restart)...")
+                withdrawSocks()
+                lifecycleState = LifecycleState.STOPPING
+                stopArtiAndWait()
+                if (desiredMode != TorMode.ON) {
+                    resetToOff()
+                    return@withLock false
+                }
+                lifecycleState = LifecycleState.STOPPED
+                true
+            }
+            if (!stoppedForRestart || desiredMode != TorMode.ON || startGeneration != targetGeneration) {
+                return@launch
+            }
+            delay(RESTART_DELAY_MS)
+            applyMutex.withLock {
+                if (desiredMode == TorMode.ON && startGeneration == targetGeneration) {
+                    lifecycleState = LifecycleState.STARTING
+                    startArti(application, useDelay = false)
+                }
+            }
+        }
+        job.invokeOnCompletion { restartInFlight.set(false) }
+        job.start()
     }
 
     private fun startInactivityMonitoring() {
@@ -579,6 +639,7 @@ class ArtiTorManager internal constructor(
             inactivityJob = null
             return
         }
+        val armedGeneration = startGeneration
         inactivityJob = appScope.launch {
             delay(INACTIVITY_TIMEOUT_MS)
             val timeSinceLastActivity = System.currentTimeMillis() - lastLogTime.get()
@@ -586,10 +647,11 @@ class ArtiTorManager internal constructor(
                 timeSinceLastActivity >= INACTIVITY_TIMEOUT_MS &&
                 _statusFlow.value.mode == TorMode.ON &&
                 _statusFlow.value.bootstrapPercent < 100 &&
-                lifecycleState == LifecycleState.RUNNING
+                lifecycleState == LifecycleState.RUNNING &&
+                startGeneration == armedGeneration
             ) {
                 Log.w(TAG, "Bootstrap inactivity detected (${timeSinceLastActivity}ms), restarting Arti")
-                currentApplication?.let { restartArti(it) }
+                currentApplication?.let { launchRestart(it, armedGeneration) }
             }
         }
     }
@@ -603,13 +665,14 @@ class ArtiTorManager internal constructor(
         retryJob?.cancel()
         if (retryAttempts < MAX_RETRY_ATTEMPTS) {
             retryAttempts++
+            val armedGeneration = startGeneration
             val delayMs = (1000L * (1 shl retryAttempts)).coerceAtMost(30000L)
             Log.w(TAG, "Scheduling Arti retry attempt $retryAttempts in ${delayMs}ms")
             retryJob = appScope.launch {
                 delay(delayMs)
                 val currentMode = _statusFlow.value.mode
-                if (currentMode == TorMode.ON) {
-                    restartArti(application)
+                if (currentMode == TorMode.ON && startGeneration == armedGeneration) {
+                    launchRestart(application, armedGeneration)
                 }
             }
         } else {
