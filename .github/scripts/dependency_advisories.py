@@ -9,9 +9,11 @@ The weekly advisory watch runs this after `cargo audit`. It reports:
   which RustSec does not carry, so lagging Arti is a signal of its own).
 
 Modes:
-  report  write the summary to stdout and $GITHUB_STEP_SUMMARY only.
-  issue   additionally keep exactly one open issue in sync with the summary:
-          create or update it while there are findings, close it when clean.
+  report  write the summary to stdout, $GITHUB_STEP_SUMMARY, and an optional
+          --summary-out file.
+  issue   retained for repositories with GitHub Issues enabled; public Wesh
+          repositories keep Issues disabled and run in report mode with
+          retained workflow artifacts instead.
 
 It never fails the job because of findings; only tooling errors fail it.
 """
@@ -118,12 +120,16 @@ def main() -> int:
     parser.add_argument("--lockfile", required=True)
     parser.add_argument("--audit-json", required=True)
     parser.add_argument("--mode", choices=["report", "issue"], default="report")
+    parser.add_argument("--summary-out", help="Optional path to write the Markdown summary.")
     args = parser.parse_args()
 
     with open(args.audit_json, encoding="utf-8") as fh:
         audit = json.load(fh)
     body, has_findings, complete = build_summary(audit, args.lockfile, pinned_arti(args.lockfile), latest_arti())
     print(body)
+    if args.summary_out:
+        with open(args.summary_out, "w", encoding="utf-8") as fh:
+            fh.write(body + "\n")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as fh:

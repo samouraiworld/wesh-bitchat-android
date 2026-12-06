@@ -2,11 +2,11 @@ name: Dependency advisories
 
 # Weekly read-only watch of the vendored Arti lockfile: RustSec advisories and
 # how far arti-client lags upstream (Tor fixes ship as TROVE entries in the
-# Arti changelog, which RustSec does not carry). Scheduled and manual runs keep
-# one issue in sync; pull requests only print the report, with a read-only
-# token. Findings never fail the job, and this is not a required check.
-# While the vendored Arti trails upstream the issue stays open by design: the
-# lag is itself the finding. An incomplete check never closes it.
+# Arti changelog, which RustSec does not carry). Public Wesh repositories keep
+# GitHub Issues disabled, so scheduled and manual runs publish the summary to
+# $GITHUB_STEP_SUMMARY and retain `audit.json` + `advisory-summary.md` as
+# workflow artifacts instead of syncing an issue. Findings never fail the job,
+# and this is not a required check.
 on:
   schedule:
     - cron: "23 6 * * 1"
@@ -52,14 +52,13 @@ jobs:
       - name: Report
         run: python3 .github/scripts/dependency_advisories.py --lockfile "$LOCKFILE" --audit-json audit.json --mode report
 
-  advisory-issue:
-    name: Arti lockfile advisory issue
+  advisory-report:
+    name: Arti lockfile advisory report
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
-      issues: write
     env:
       LOCKFILE: tools/arti-build/Cargo.lock
     steps:
@@ -78,7 +77,14 @@ jobs:
           python3 -c 'import json; json.load(open("audit.json"))'
 
       - name: Report
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: python3 .github/scripts/dependency_advisories.py --lockfile "$LOCKFILE" --audit-json audit.json --mode issue
+        run: python3 .github/scripts/dependency_advisories.py --lockfile "$LOCKFILE" --audit-json audit.json --mode report --summary-out advisory-summary.md
+
+      - name: Upload advisory report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arti-advisory-report
+          path: |
+            audit.json
+            advisory-summary.md
+          retention-days: 90
+          if-no-files-found: error
